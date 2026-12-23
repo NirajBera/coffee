@@ -315,12 +315,13 @@ export async function createScene(canvas, opts = {}) {
     plate: new THREE.MeshPhysicalMaterial({ map: plateTexture(), roughness: .35, metalness: .15, clearcoat: .8 }),
     cap: new THREE.MeshPhysicalMaterial({ map: capTexture(), roughness: .35, metalness: .15, clearcoat: .8 }),
     ground: new THREE.MeshStandardMaterial({ map: groundTexture(), roughness: .92 }),
-    crema: new THREE.MeshPhysicalMaterial({ map: cremaTexture(), roughness: .28, clearcoat: .8, clearcoatRoughness: .15 }),
+    crema: new THREE.MeshPhysicalMaterial({ map: cremaTexture(), roughness: .34, clearcoat: .35, clearcoatRoughness: .3 }),
     latte: new THREE.MeshPhysicalMaterial({ map: latteTexture(), roughness: .42, clearcoat: .4, transparent: true, opacity: 0, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 }),
     bean: new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: .42, clearcoat: .7, clearcoatRoughness: .28, sheen: .4, sheenColor: new THREE.Color(0x7a4a2a) }),
-    shot: new THREE.MeshPhysicalMaterial({ color: 0x4a200c, roughness: .12, clearcoat: 1, transparent: true, opacity: .93 }),
-    milk: new THREE.MeshPhysicalMaterial({ color: 0xf8f1e6, roughness: .3, clearcoat: .5 }),
+    shot: new THREE.MeshPhysicalMaterial({ color: 0x5e290d, roughness: .08, clearcoat: .5, sheen: .4, sheenColor: 0xc07a3a }),
+    milk: new THREE.MeshPhysicalMaterial({ color: 0xfaf5ec, roughness: .16, clearcoat: .25, clearcoatRoughness: .2, sheen: .3, sheenColor: 0xffffff }),
   };
+  M.milkIn = M.milk.clone();   // the milk in the jug (the render lifts it a little: the chrome around it bounces light in)
   for (const k in M) M[k].name = k;
 
   const add = (parent, geo, mat, p, r, o = {}) => {
@@ -509,8 +510,78 @@ export async function createScene(canvas, opts = {}) {
   const latte = add(cup, new THREE.CircleGeometry(1, 64), M.latte, [0, .1006, 0], [-PI / 2, 0, 0], { cast: false });
 
   const jug = new THREE.Group(); cup.add(jug);
-  add(jug, lathe([[0, 0], [.05, 0], [.054, .004], [.056, .03], [.055, .07], [.05, .1], [.046, .122], [.047, .132], [.05, .138], [.046, .139], [.043, .128], [.042, .12], [.046, .1], [.05, .07], [.05, .03], [0, .006]], 64), M.chromeD);
+  // a milk pitcher: the rim is drawn out into a spout on the -x side, where it pours
+  const spout = (h, c) => { const t = clamp((h - .09) / .049), w = Math.pow(Math.max(0, c), 6); return [.014 * t * t * w, .004 * t * t * w]; };
+  {
+    const g = lathe([[0, 0], [.05, 0], [.054, .004], [.056, .03], [.055, .07], [.05, .1], [.046, .122], [.047, .132], [.05, .138], [.046, .139], [.043, .128], [.042, .12], [.046, .1], [.05, .07], [.05, .03], [0, .006]], 96);
+    const P = g.attributes.position;
+    for (let i = 0; i < P.count; i++) {
+      const x = P.getX(i), y = P.getY(i), z = P.getZ(i), r = Math.hypot(x, z);
+      if (r < 1e-6) continue;
+      const [d, up] = spout(y, -x / r);
+      P.setXYZ(i, x + x / r * d, y + up, z + z / r * d);
+    }
+    g.computeVertexNormals();
+    // the lathe seam has two copies of each vertex: give both the same normal so no line shows
+    const N = g.attributes.normal, np = 16, seg = 96, tn = V();
+    for (let j = 0; j < np; j++) { const a = j, b = seg * np + j; tn.set(N.getX(a) + N.getX(b), N.getY(a) + N.getY(b), N.getZ(a) + N.getZ(b)).normalize(); N.setXYZ(a, tn.x, tn.y, tn.z); N.setXYZ(b, tn.x, tn.y, tn.z); }
+    add(jug, g, M.chromeD);
+  }
   add(jug, new THREE.TorusGeometry(.036, .0075, 12, 32, PI), M.chrome, [-.054, .076, 0], [0, 0, PI / 2]);
+  const JUG_R = new THREE.Euler(-.25, .2, 1.2);      // the jug's pose while it pours (see update)
+  const MILK_R = .0049;                                // the milk stream's radius where it leaves the spout (cup units)
+  const lipEnd = V();                                  // where the milk, having run over the spout, starts to fall (jug space)
+  let lipFlow;
+  { // the milk in the jug: level (horizontal in the cup's space), a hair under the tip of the spout, cut to the inside of the jug
+    const ri = h => { const p = [[.03, .05], [.07, .05], [.1, .046], [.12, .042], [.128, .043], [.139, .046]]; if (h <= p[0][0]) return p[0][1]; for (let k = 1; k < p.length; k++) if (h <= p[k][0]) { const [h0, r0] = p[k - 1], [h1, r1] = p[k]; return r0 + (r1 - r0) * (h - h0) / (h1 - h0); } return p[p.length - 1][1]; };
+    const inside = q => {
+      const r = Math.hypot(q.x, q.z), c = r > 1e-6 ? -q.x / r : 0, [d, up] = spout(q.y, c);
+      return q.y < .139 + up - .0004 && q.y > .006 + .024 * r / .05 + .0005 && r < ri(q.y) + d - .0005;
+    };
+    const n = V(0, 1, 0).applyQuaternion(new THREE.Quaternion().setFromEuler(JUG_R).invert());
+    const [d0, up0] = spout(.139, 1), Tin = V(-(.046 + d0), .139 + up0, 0);   // the inner edge of the spout at its tip: the lowest point of the rim
+    const P0 = V().copy(Tin).addScaledVector(n, -.0012);
+    const onPlane = q => q.sub(tv.copy(n).multiplyScalar(n.dot(tv2.subVectors(q, P0))));
+    const tv = V(), tv2 = V(), u = V(1, 0, 0).cross(n).normalize(), w = V().crossVectors(n, u);
+    const ring = C => { const out = []; for (let k = 0; k < 96; k++) { const a = k / 96 * PI * 2, d = V().addScaledVector(u, Math.cos(a)).addScaledVector(w, Math.sin(a)); let t0 = 0, t1 = .002; while (t1 < .3 && inside(V().copy(C).addScaledVector(d, t1))) { t0 = t1; t1 += .002; } for (let i = 0; i < 14; i++) { const tm = (t0 + t1) / 2; if (inside(V().copy(C).addScaledVector(d, tm))) t0 = tm; else t1 = tm; } out.push(V().copy(C).addScaledVector(d, t0)); } return out; };
+    // a point well inside: the middle of all the grid points of the plane that are inside the jug
+    let C = V(), cn = 0;
+    for (let x = -.07; x <= .07; x += .003) for (let z = -.07; z <= .07; z += .003) {
+      const q = V(x, (n.dot(P0) - n.x * x - n.z * z) / n.y, z); if (inside(q)) { C.add(q); cn++; }
+    }
+    C.multiplyScalar(1 / cn); let B = ring(C);
+    C = B.reduce((a, b) => a.add(b), V()).multiplyScalar(1 / B.length); B = ring(C);
+    const pos = [C.x, C.y, C.z], nor = [n.x, n.y, n.z], idx = [];
+    B.forEach((b, k) => { pos.push(b.x, b.y, b.z); nor.push(n.x, n.y, n.z); idx.push(0, 1 + k, 1 + (k + 1) % B.length); });
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3)); g.setIndex(idx);
+    if (n.dot(V().crossVectors(V().subVectors(B[0], C), V().subVectors(B[1], C))) < 0) idx.reverse(), g.setIndex(idx);
+    add(jug, g, M.milkIn, null, null, { cast: false });
+
+    // the milk running over the spout: a low, wide tongue that starts on the milk, rises over the lip, rounds and turns down
+    // into the falling stream (which starts at lipEnd with the same round section, so there is no edge between them)
+    const RS = MILK_R / .7;   // the stream's radius where it starts, in jug units
+    const F = V(-1, 0, 0).addScaledVector(n, n.x).normalize();   // level, out of the spout
+    const at = (f, u) => V().copy(Tin).addScaledVector(F, f).addScaledVector(n, u);
+    // it lies on the milk behind the tip, rolls over the tip and bends smoothly down into the stream
+    // a thin sheet as wide as the spout, narrowing into the round stream as it turns down
+    const Cs = [at(-.011, -.0005), at(-.0065, 0), at(-.0025, .001), at(.0015, .0014), at(.0052, -.0006), at(.0078, -.0052), at(.009, -.0125)];
+    const As = [.0038, .0068, .0084, .0088, .0080, RS * 1.04, RS], Bs = [.0006, .0011, .0018, .0024, .0036, RS * .92, RS];
+    lipEnd.copy(Cs[Cs.length - 1]);
+    const K = 24, pos2 = [], idx2 = [], T = V(), Uu = V(), S = V(), q = V();
+    const curve = new THREE.CatmullRomCurve3(Cs, false, 'centripetal'), NS = 40;
+    const lerpArr = (arr, u) => { const f = u * (arr.length - 1), i = Math.min(arr.length - 2, Math.floor(f)), t = f - i, e = t * t * (3 - 2 * t); return arr[i] + (arr[i + 1] - arr[i]) * e; };
+    for (let i = 0; i <= NS; i++) {
+      const u = i / NS, c = curve.getPointAt(u); curve.getTangentAt(u, T);
+      Uu.copy(n).addScaledVector(T, -n.dot(T)).normalize(); S.crossVectors(T, Uu);
+      const a = lerpArr(As, u), b = lerpArr(Bs, u);
+      for (let k = 0; k < K; k++) { const t = k / K * PI * 2; q.copy(c).addScaledVector(S, Math.cos(t) * a).addScaledVector(Uu, Math.sin(t) * b); pos2.push(q.x, q.y, q.z); }
+    }
+    for (let i = 0; i < NS; i++) for (let k = 0; k < K; k++) { const a = i * K + k, b = i * K + (k + 1) % K; idx2.push(a, a + K, b, b, a + K, b + K); }
+    const c0 = curve.getPointAt(0), c1 = curve.getPointAt(1), i0 = pos2.length / 3; pos2.push(c0.x, c0.y, c0.z, c1.x, c1.y, c1.z);
+    for (let k = 0; k < K; k++) { idx2.push(i0, k, (k + 1) % K); idx2.push(i0 + 1, NS * K + (k + 1) % K, NS * K + k); }
+    const g2 = new THREE.BufferGeometry(); g2.setAttribute('position', new THREE.Float32BufferAttribute(pos2, 3)); g2.setIndex(idx2); g2.computeVertexNormals();
+    lipFlow = add(jug, g2, M.milk, null, null, { cast: false }); lipFlow.visible = false;
+  }
   
   /* ------------------------------------------------------------- beans */
   const beanGeo = (() => {
@@ -567,9 +638,28 @@ export async function createScene(canvas, opts = {}) {
   beans.instanceColor.needsUpdate = true;
 
   /* ------------------------------------------------------------- streams */
-  const streamGeo = new THREE.CylinderGeometry(1, 1, 1, 12, 1, true).translate(0, -.5, 0);
-  const shots = [0, 1].map(() => { const m = new THREE.Mesh(streamGeo, M.shot); m.frustumCulled = false; m.visible = false; scene.add(m); return m; });
-  const milk = new THREE.Mesh(streamGeo, M.milk); milk.frustumCulled = false; milk.visible = false; scene.add(milk);
+  // a falling liquid: a smooth closed stream down -y (length 1, radius 1: aimStream scales it), rounded at both ends,
+  // its radius along the way rad(t), and never quite straight: a slow, slight sway (sx, sz in units of its radius)
+  const streamOf = (rad, sx, sz, ph) => {
+    const pts = [], E = .05;
+    for (let k = 60; k >= 0; k--) {
+      const t = k / 60, cap = t < E ? Math.sqrt(1 - (1 - t / E) ** 2) : t > 1 - E ? Math.sqrt(1 - (1 - (1 - t) / E) ** 2) : 1;
+      pts.push([rad(t) * cap, -t]);
+    }
+    const g = lathe(pts, 40), P = g.attributes.position;
+    for (let i = 0; i < P.count; i++) { const t = -P.getY(i); P.setX(i, P.getX(i) + sx * Math.sin(t * 5.3 + .6 + ph) * Math.min(1, t * 6)); P.setZ(i, P.getZ(i) + sz * Math.sin(t * 3.9 + 2.1 + ph) * Math.min(1, t * 6)); }
+    g.computeVertexNormals();
+    const N = g.attributes.normal, n = V();   // the seam has two copies of each vertex: one normal for both, so no line shows
+    for (let j = 0; j < pts.length; j++) { const a = j, b = 40 * pts.length + j; n.set(N.getX(a) + N.getX(b), N.getY(a) + N.getY(b), N.getZ(a) + N.getZ(b)).normalize(); N.setXYZ(a, n.x, n.y, n.z); N.setXYZ(b, n.x, n.y, n.z); }
+    return g;
+  };
+  // espresso leaves each spout as wide as its hole and thins fast as it falls, like warm honey; the two are not twins
+  const shotGeo = [0, 1].map(k => streamOf(t => (.52 + .48 * Math.exp(-t / .09)) * (1 + .025 * Math.sin(t * 11 + k * 2)), .12, .09, 1.3 + k * 2.4));
+  const shots = [0, 1].map(k => { const m = new THREE.Mesh(shotGeo[k], M.shot); m.frustumCulled = false; m.visible = false; scene.add(m); return m; });
+  // the milk: wide where it leaves the spout, a little thinner as it falls (it speeds up)
+  const milkGeo = streamOf(t => (1 - .18 * t) * (1 + .03 * Math.sin(t * 7.1 + 1)), .22, .14, 0);
+  const milk = new THREE.Mesh(milkGeo, M.milk); milk.frustumCulled = false; milk.visible = false; scene.add(milk);
+
   const DOWN = V(0, -1, 0);
   const aimStream = (mesh, from, to, r) => {
     const d = tv.subVectors(to, from); const len = d.length();
@@ -766,8 +856,8 @@ export async function createScene(canvas, opts = {}) {
     latte.visible = st.latte > .01 && surf.visible;
 
     const jIn = W(5);
-    jug.position.set(.16 + (1 - jIn) * .5, .16 + (1 - jIn) * .2, -.02);
-    jug.rotation.set(-.25, .2, 1.2 + (1 - jIn) * .4);
+    jug.position.set(.145 + (1 - jIn) * .5, .14 + (1 - jIn) * .22, -.044);   // low over the cup, as a barista pours latte art
+    jug.rotation.set(JUG_R.x, JUG_R.y, JUG_R.z + (1 - jIn) * .4);
     jug.scale.setScalar(.7);
     jug.visible = jIn > .01;
     cup.updateMatrixWorld(true);
@@ -776,16 +866,21 @@ export async function createScene(canvas, opts = {}) {
     const shotOk = ap > .98 && ac > .98 && (BAKE ? pGrow > .02 && pStop < .98 : st.pour > .02);
     for (let k = 0; k < 2; k++) {
       if (!shotOk) { shots[k].visible = false; continue; }
-      const from = pf.localToWorld(tv2.set(k ? .02 : -.02, -.113, 0));
+      const from = pf.localToWorld(tv2.set(k ? .02 : -.02, -.111, 0));   // just inside the spout, so it comes out of it with no gap
       const to = cup.localToWorld(tv3.set(k ? .016 : -.016, ly, 0));
-      if (BAKE) { tv4.lerpVectors(from, to, pStop); to.lerpVectors(from, to, pGrow); aimStream(shots[k], tv4, to, .0052 * pf.scale.x); }
-      else { to.lerpVectors(from, to, st.pour); aimStream(shots[k], from, to, .0052 * pf.scale.x * (1 + Math.sin(time * 23 + k * 2) * .12)); }
+      to.add(tv.subVectors(to, from).multiplyScalar(.06));   // a little past the coffee: its end is under the surface
+      if (BAKE) { tv4.lerpVectors(from, to, pStop); to.lerpVectors(from, to, pGrow); aimStream(shots[k], tv4, to, .0056 * pf.scale.x); }
+      else { to.lerpVectors(from, to, st.pour); aimStream(shots[k], from, to, .0056 * pf.scale.x * (1 + Math.sin(time * 23 + k * 2) * .06)); }
     }
+    lipFlow.visible = jug.visible && (BAKE ? mGrow > .02 && mStop < .02 : st.milk > .3);
     if ((BAKE ? mGrow > .02 && mStop < .98 : st.milk > .02) && jug.visible) {
-      const from = jug.localToWorld(tv2.set(-.05, .138, 0));
-      const to = cup.localToWorld(tv3.set(0, ly, 0));
-      if (BAKE) { tv4.lerpVectors(from, to, mStop); to.lerpVectors(from, to, mGrow); aimStream(milk, tv4, to, .0046 * cup.scale.x); }
-      else { to.lerpVectors(from, to, st.milk); aimStream(milk, from, to, .0075 * cup.scale.x * (1 + Math.sin(time * 19) * .1)); }
+      const from = jug.localToWorld(tv2.copy(lipEnd));   // the end of the milk running over the spout
+      // it falls almost straight down, carried a little forward by the pour
+      cup.worldToLocal(tv3.copy(from)); tv3.x -= .011; tv3.z += .001; tv3.y = ly;
+      const to = cup.localToWorld(tv3);
+      to.add(tv.subVectors(to, from).multiplyScalar(.08));   // a little past the coffee, so its end is under the surface
+      if (BAKE) { tv4.lerpVectors(from, to, mStop); to.lerpVectors(from, to, mGrow); aimStream(milk, tv4, to, MILK_R * cup.scale.x); }
+      else { to.lerpVectors(from, to, st.milk); aimStream(milk, from, to, MILK_R * cup.scale.x * (1 + Math.sin(time * 19) * .04)); }
     } else milk.visible = false;
 
     // beans: float around the machine, or rain into the basket in the dose scene
