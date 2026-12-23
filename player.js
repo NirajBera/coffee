@@ -50,22 +50,43 @@ export async function createScene(glCanvas, opts = {}) {
 
   let set = null, vw = innerWidth, vh = innerHeight, dpr = 1, rect = { x: 0, w: 1, h: 1 }, ir = rect;
   const sets = {};
-  const st = { px: 0, py: 0, last: '', s: 0, ps: 0, vel: 0, da: -1, db: -1 };
+  const st = { px: 0, py: 0, last: '', s: 0, ps: 0, vel: 0, da: -1, db: -1, fk: '' };
+  let glDirty = true;
   const rot = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
   const pa = new THREE.Vector3(), pb = new THREE.Vector3(), qa = new THREE.Quaternion(), qb = new THREE.Quaternion(), sa = new THREE.Vector3(), sb = new THREE.Vector3();
   const ma = new THREE.Matrix4(), mb = new THREE.Matrix4();
   const MOB = () => vw / vh < 1;
 
   /* ---- frames: kept compressed in memory, and only the few around the reader are unpacked.
-     Drawing an image the browser has not unpacked yet costs 20 to 30 ms on the main thread, which
-     is what made scrolling stutter. createImageBitmap unpacks off the main thread, ahead of the
-     scroll, and an unpacked frame draws in under 1 ms. */
+     Unpacking runs in a few workers, at the file's own size: the page itself never waits for it.
+     (Asking createImageBitmap to resize, as before, does the resize on the main thread: about 27 ms
+     a frame, which is what made scrolling stutter.) The canvas scales the picture when it draws it. */
   const HAS_BM = typeof createImageBitmap === 'function';
-  let bmResize = true;
-  const unpack = (blob, w, h) => {
-    if (!HAS_BM) return new Promise((res, rej) => { const im = new Image(); im.onload = () => (im.decode ? im.decode().catch(() => {}) : Promise.resolve()).then(() => res(im)); im.onerror = rej; im.src = URL.createObjectURL(blob); });
-    if (bmResize) return createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' }).catch(() => { bmResize = false; return createImageBitmap(blob); });
-    return createImageBitmap(blob);
+  const unpackHere = blob => HAS_BM ? createImageBitmap(blob) : new Promise((res, rej) => { const im = new Image(); im.onload = () => (im.decode ? im.decode().catch(() => {}) : Promise.resolve()).then(() => res(im)); im.onerror = rej; im.src = URL.createObjectURL(blob); });
+  const cores = navigator.hardwareConcurrency || 4;
+  const MAXQ = clamp(Math.floor(cores / 2), 2, 6);   // unpacks in flight at once
+  let pool = [], jid = 0, rr = 0, wfail = 0;
+  const jobs = new Map();
+  if (HAS_BM && typeof Worker === 'function') {
+    try {
+      const src = 'onmessage=e=>{const{id,blob}=e.data;if(typeof createImageBitmap!=="function"){postMessage({id,bm:null,no:1});return;}createImageBitmap(blob).then(bm=>postMessage({id,bm},[bm]),()=>postMessage({id,bm:null}))};';
+      const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+      for (let i = 0; i < Math.min(MAXQ, 3); i++) {
+        const w = new Worker(url);
+        // a browser that cannot unpack in a worker unpacks here instead, as before
+        w.onmessage = e => { const j = jobs.get(e.data.id); if (!j) return; jobs.delete(e.data.id); if (e.data.bm) j.res(e.data.bm); else { if (e.data.no || ++wfail > 2) pool = []; j.here(); } };
+        w.onerror = () => { pool = []; for (const j of jobs.values()) j.here(); jobs.clear(); };
+        pool.push(w);
+      }
+    } catch (e) { pool = []; }
+  }
+  const unpack = blob => {
+    if (!pool.length) return unpackHere(blob);
+    return new Promise((res, rej) => {
+      const id = ++jid;
+      jobs.set(id, { res, rej, here: () => unpackHere(blob).then(res, rej) });
+      pool[rr++ % pool.length].postMessage({ id, blob });
+    });
   };
   const drop = b => { if (b && b.close) b.close(); };
 
@@ -92,7 +113,7 @@ export async function createScene(glCanvas, opts = {}) {
       const one = k => Promise.all([
         get(`frames/${name}/f${String(k).padStart(4, '0')}.${ext}${ver}`),
         meta.sh[k] ? get(`frames/${name}/s${String(k).padStart(4, '0')}.${ext}${ver}`) : null,
-      ]).then(([a, b]) => { if (a) { S.blob[k] = a; S.sblob[k] = b; S.got[k] = 1; S.dirty = true; } });
+      ]).then(([a, b]) => { if (a) { S.blob[k] = a; S.sblob[k] = b; S.got[k] = 1; } });
       const first = next();
       return one(first).then(() => {
         const worker = () => { const k = next(); return k < 0 ? null : one(k).then(worker); };
@@ -104,15 +125,12 @@ export async function createScene(glCanvas, opts = {}) {
     return S.ready;
   }
 
-  // unpacked size = what the screen shows (never more than the file), and how many fit the memory budget
+  // frames are unpacked at the file's size; how many fit the memory budget
   function sizeFor(S) {
-    const tw = Math.min(S.iw, Math.round(vh * (S.meta.ia || S.meta.aspect) * dpr)), th = Math.min(S.ih, Math.round(vh * dpr));
-    // small changes (a phone's address bar sliding away) keep the unpacked frames: they are just drawn a little bigger
-    if (S.dw && Math.abs(tw - S.dw) / S.dw < .25 && Math.abs(th - S.dh) / S.dh < .25) return;
-    S.gen++; for (const e of S.cache.values()) { drop(e.a); drop(e.b); } S.cache.clear(); S.pend.clear();
-    S.dw = tw; S.dh = th;
-    const budget = (S.name === 'mobile' ? 150 : 260) * 1048576;
-    S.cap = clamp(Math.floor(budget / (tw * th * 4 * 1.25)), 10, 80);
+    if (S.dw) return;
+    S.dw = S.iw; S.dh = S.ih;
+    const budget = (S.name === 'mobile' ? 170 : 320) * 1048576;
+    S.cap = clamp(Math.floor(budget / (S.iw * S.ih * 4 * 1.25)), 10, 80);
     S.dirty = true;
   }
 
@@ -120,33 +138,54 @@ export async function createScene(glCanvas, opts = {}) {
   function want(S, k, _d, wait) {
     if (k < 0 || k >= S.n || S.cache.has(k) || S.pend.has(k) || !S.got[k]) return Promise.resolve();
     const gen = S.gen; S.pend.add(k);
+    const t0 = performance.now();
     const p = Promise.all([
-      unpack(S.blob[k], S.dw, S.dh),
-      S.sblob[k] ? unpack(S.sblob[k], Math.max(1, S.dw >> 1), Math.max(1, S.dh >> 1)) : null,
+      unpack(S.blob[k]),
+      S.sblob[k] ? unpack(S.sblob[k]) : null,
     ]).then(([a, b]) => {
       if (gen !== S.gen) { drop(a); drop(b); return; }
-      S.pend.delete(k); S.cache.set(k, { a, b }); S.dirty = true;
+      S.pend.delete(k); S.cache.set(k, { a, b });
+      // how long an unpack takes here, to look far enough ahead when the reader moves fast
+      S.lat = S.lat ? S.lat * .8 + (performance.now() - t0) * .2 : performance.now() - t0;
     }, () => { S.pend.delete(k); });
     return wait ? p : Promise.resolve();
   }
 
-  // keep the frames around the reader unpacked: more ahead in the scroll direction, a few behind,
-  // spaced out when the scroll is fast (there is no time to show every frame then)
+  // keep the frames around the reader unpacked: more ahead in the scroll direction, a few behind.
+  // When the scroll is fast there is no time to unpack every frame, so the ones ahead are spaced
+  // out evenly, starting where the reader will be by the time they are ready.
   function schedule(S, k) {
     const dir = st.vel < 0 ? -1 : 1, speed = Math.abs(st.vel);
     const stride = clamp(Math.round(speed / 40), 1, 6);
-    const ahead = Math.ceil(S.cap * .7), behind = S.cap - ahead;
-    const keep = new Set();
-    const add = j => { if (j >= 0 && j < S.n) keep.add(j); };
-    add(k); add(k + 1);
-    if (S === set) { add(st.da); add(st.db); }   // never drop what is on screen before its replacement is ready
-    for (let d = 1; keep.size < S.cap && d <= ahead + behind; d++) {
-      add(dir > 0 ? k + 1 + d * stride : k - d * stride);
-      if (d % 3 === 0) add(dir > 0 ? k - d / 3 : k + 1 + d / 3);
+    const lead = clamp(Math.round(speed * (S.lat || 60) / 1000 * .6), 0, 40);
+    const ahead = Math.ceil(S.cap * .7);
+    const list = [];
+    const add = j => { if (j >= 0 && j < S.n) list.push(j); };
+    add(k); add(k + dir);
+    for (let d = 0; list.length < S.cap && d <= ahead; d++) {
+      add(k + dir * (1 + lead + d * stride));
+      if (d % 3 === 2) add(k - dir * (1 + d / 3));
     }
-    for (const [j, e] of S.cache) if (!keep.has(j)) { drop(e.a); drop(e.b); S.cache.delete(j); }
+    // drop unpacked frames only when the cache is full, farthest from the reader first
+    // (never the frame on screen, until its replacement is drawn)
+    if (S.cache.size > S.cap) {
+      const far = [...S.cache.keys()].filter(j => !(S === set && j === st.da)).sort((x, y) => Math.abs(y - k) - Math.abs(x - k));
+      for (const j of far) { if (S.cache.size <= S.cap) break; const e = S.cache.get(j); drop(e.a); drop(e.b); S.cache.delete(j); }
+    }
     let busy = S.pend.size;
-    for (const j of keep) { if (busy >= 4) break; if (!S.cache.has(j) && !S.pend.has(j) && S.got[j]) { want(S, j); busy++; } }
+    for (const j of list) {
+      if (busy >= MAXQ) break;
+      if (!S.cache.has(j) && !S.pend.has(j) && S.got[j]) {
+        // room for it: only by dropping a frame farther away than this one
+        if (S.cache.size + S.pend.size >= S.cap) {
+          let fj = -1, fd = Math.abs(j - k);
+          for (const c of S.cache.keys()) if (Math.abs(c - k) > fd && !(S === set && c === st.da)) { fd = Math.abs(c - k); fj = c; }
+          if (fj < 0) break;
+          const e = S.cache.get(fj); drop(e.a); drop(e.b); S.cache.delete(fj);
+        }
+        want(S, j); busy++;
+      }
+    }
   }
 
   // the unpacked frame closest to k, when k itself is not ready yet
@@ -173,6 +212,7 @@ export async function createScene(glCanvas, opts = {}) {
       floorMat.uniforms.uRes.value.set(w * renderer.getPixelRatio(), h * renderer.getPixelRatio());
       const mob = w / h < 1;
       floorMat.uniforms.uY0.value = mob ? .26 : .18; floorMat.uniforms.uY1.value = mob ? .42 : .45;
+      st.fk = ''; glDirty = true;   // setSize cleared the canvas
     }
     choose();
     for (const S of Object.values(sets)) if (S.meta) sizeFor(S);
@@ -222,21 +262,20 @@ export async function createScene(glCanvas, opts = {}) {
       ctx.clearRect(0, 0, fr.width, fr.height);
       const EA = S.cache.get(a), EB = S.cache.get(b);
       // soft floor shadow, only where the floor is
-      if (vf > .01 && (EA.b || EB.b)) {
-        if (shc.width !== ow || shc.height !== oh) { shc.width = ow; shc.height = oh; }
-        sctx.globalCompositeOperation = 'source-over'; sctx.clearRect(0, 0, ow, oh);
-        sctx.globalCompositeOperation = 'lighter';
-        if (EA.b) { sctx.globalAlpha = 1 - w; sctx.drawImage(EA.b, 0, 0, ow, oh); }
-        if (w > 0 && EB.b) { sctx.globalAlpha = w; sctx.drawImage(EB.b, 0, 0, ow, oh); }
-        // same screen-height fade as the floor, so no shadow floats over the words
-        sctx.globalAlpha = 1; sctx.globalCompositeOperation = 'destination-in';
-        const mob = MOB(), y0 = mob ? .26 : .18, y1 = mob ? .42 : .45, g = sctx.createLinearGradient(0, 0, 0, oh);
-        for (let j = 0; j <= 10; j++) { const u = j / 10, sy = lerp(y1, y0, u); g.addColorStop(1 - sy, `rgba(0,0,0,${(1 - sstep(y0, y1, sy)).toFixed(3)})`); }
-        g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,1)');
-        sctx.fillStyle = g; sctx.fillRect(0, 0, ow, oh);
-        if (ox > 0) sideFade(sctx, ow, oh);
-        sctx.globalCompositeOperation = 'source-over';
-        ctx.globalAlpha = vf * .85; ctx.drawImage(shc, ox, 0); ctx.globalAlpha = 1;
+      if (vf > .01 && EA.b) {
+        // same screen-height fade as the floor, so no shadow floats over the words; the fade is
+        // made once per size, and applied while the shadow is the only thing on the canvas
+        const mob = MOB(), mk = `${ow}|${oh}|${ox > 0}|${mob}`;
+        if (shc.key !== mk) {
+          shc.key = mk; shc.width = ow; shc.height = oh;
+          const y0 = mob ? .26 : .18, y1 = mob ? .42 : .45, g = sctx.createLinearGradient(0, 0, 0, oh);
+          for (let j = 0; j <= 10; j++) { const u = j / 10, sy = lerp(y1, y0, u); g.addColorStop(1 - sy, `rgba(0,0,0,${(1 - sstep(y0, y1, sy)).toFixed(3)})`); }
+          g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,1)');
+          sctx.fillStyle = g; sctx.fillRect(0, 0, ow, oh);
+          if (ox > 0) { sctx.globalCompositeOperation = 'destination-in'; sideFade(sctx, ow, oh); sctx.globalCompositeOperation = 'source-over'; }
+        }
+        ctx.globalAlpha = vf * .85; ctx.drawImage(EA.b, ox, 0, ow, oh); ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'destination-in'; ctx.drawImage(shc, ox, 0); ctx.globalCompositeOperation = 'source-over';
       }
       if (w === 0 && ox <= 0) ctx.drawImage(EA.a, ox, 0, ow, oh);          // the common case: one frame, straight to the screen
       else {
@@ -252,17 +291,21 @@ export async function createScene(glCanvas, opts = {}) {
       }
     }
 
-    // floor follows the machine's pose of the frames on screen
+    // floor follows the machine's pose of the frames on screen; it is drawn again only when it changes
     if (renderer) {
-      ma.fromArray(M.mach[a]); mb.fromArray(M.mach[b]);
-      ma.decompose(pa, qa, sa); mb.decompose(pb, qb, sb);
-      pa.lerp(pb, w); qa.slerp(qb, w); sa.lerp(sb, w);
-      floor.matrix.compose(pa, qa, sa).multiply(rot); floor.matrixWorldNeedsUpdate = true;
       const i0 = Math.min(7, Math.floor(s)), e = ease(clamp((s - i0 - .18) / .64));
-      floorMat.uniforms.uA.value.set(...FLA[i0].map((c, j) => lerp(c, FLA[i0 + 1][j], e)));
-      floorMat.uniforms.uB.value.set(...FLB[i0].map((c, j) => lerp(c, FLB[i0 + 1][j], e)));
-      floorMat.uniforms.uOp.value = vf;
-      floor.visible = vf > .002;
+      const fk = vf > .002 ? `${a}|${i0}|${e.toFixed(4)}|${vf.toFixed(4)}` : 'off';
+      if (fk !== st.fk) {
+        st.fk = fk; glDirty = true;
+        ma.fromArray(M.mach[a]); mb.fromArray(M.mach[b]);
+        ma.decompose(pa, qa, sa); mb.decompose(pb, qb, sb);
+        pa.lerp(pb, w); qa.slerp(qb, w); sa.lerp(sb, w);
+        floor.matrix.compose(pa, qa, sa).multiply(rot); floor.matrixWorldNeedsUpdate = true;
+        floorMat.uniforms.uA.value.set(...FLA[i0].map((c, j) => lerp(c, FLA[i0 + 1][j], e)));
+        floorMat.uniforms.uB.value.set(...FLB[i0].map((c, j) => lerp(c, FLB[i0 + 1][j], e)));
+        floorMat.uniforms.uOp.value = vf;
+        floor.visible = vf > .002;
+      }
     }
 
     const P = (pt, qt) => ({ x: rect.x + lerp(pt[0], qt[0], w) * rect.w + +tx, y: lerp(pt[1], qt[1], w) * rect.h + +ty });
@@ -271,5 +314,5 @@ export async function createScene(glCanvas, opts = {}) {
 
   resize(innerWidth, innerHeight);
   await sets[MOB() ? 'mobile' : 'desktop'].ready;
-  return { update, resize, render: () => { if (renderer) renderer.render(scene, camera); } };
+  return { update, resize, render: () => { if (renderer && glDirty) { glDirty = false; renderer.render(scene, camera); } } };
 }

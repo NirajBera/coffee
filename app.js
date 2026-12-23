@@ -98,7 +98,7 @@ function stopTour() {
 tourBtn.addEventListener('click', e => { e.stopPropagation(); playing ? stopTour() : startTour(); });
 
 /* ---- elements driven by the scroll value ---- */
-const layers = $$('[data-i]').map(el => ({ el, ids: el.dataset.i.split(',').map(Number), kind: el.dataset.k || 'fade', last: -1 }));
+const layers = $$('[data-i]').map(el => ({ el, ids: el.dataset.i.split(',').map(Number), kind: el.dataset.k || 'fade', last: -1, ink: el.matches('.sc, .sw') }));
 const navLinks = $$('.nav a');
 const cnt = $('#cnt'), sun = $('.prog .sun'), progLine = $('.prog i'), prog = $('.prog');
 const rings = $('#rings'), stamp = $('.stamp svg');
@@ -111,7 +111,18 @@ const rings = $('#rings'), stamp = $('.stamp svg');
   $('#ticks').setAttribute('d', d);
 }
 const swatches = $$('.sw button');
-let lastNav = -1, lastIdx = -1, lastCols = '';
+let lastNav = -1, lastIdx = -1, lastBg = '', lastInk = '', inkNow = [];
+// The scene colours are set only on the elements that show them, and only while they are on
+// screen. Setting them on the root, as before, made the browser restyle the whole page every
+// frame: about 6 ms a frame on a laptop and far more on a phone.
+const bgEls = [root, document.body, $('.stage')];            // the page colour
+const bgVarEls = $$('.tour, .arr');                           // text or hover colour taken from the page colour
+const inkEls = $$('.hd, .bar');                               // always on screen
+const inkOf = el => { el._ink = lastInk; const st = el.style; st.setProperty('--ink', inkNow[0]); st.setProperty('--btn', inkNow[1]); st.setProperty('--bink', inkNow[2]); };
+const stampLayer = $('.stamp');
+// width of the progress line, measured only when it changes (reading it every frame forces a layout)
+let pw = prog.clientWidth;
+if (window.ResizeObserver) new ResizeObserver(() => { pw = prog.clientWidth; }).observe(prog);
 
 function tvis(s, i) { return 1 - sstep(.1, .34, Math.abs(s - i)); }
 
@@ -121,19 +132,21 @@ function ui(s, time, info) {
   // the page colour glides; the header text and buttons switch quickly in the middle,
   // so they never fade into a background of the same in-between tone
   const k = sstep(.38, .62, e);
-  const cols = mix(A.bg, Bc.bg, e) + mix(A.ink, Bc.ink, k) + mix(A.btn, Bc.btn, k) + mix(A.bink, Bc.bink, k);
-  if (cols !== lastCols) {
-    lastCols = cols;
-    root.style.setProperty('--bg', mix(A.bg, Bc.bg, e));
-    root.style.setProperty('--ink', mix(A.ink, Bc.ink, k));
-    root.style.setProperty('--btn', mix(A.btn, Bc.btn, k));
-    root.style.setProperty('--bink', mix(A.bink, Bc.bink, k));
+  const bg = mix(A.bg, Bc.bg, e);
+  if (bg !== lastBg) {
+    lastBg = bg;
+    for (const el of bgEls) el.style.backgroundColor = bg;
+    for (const el of bgVarEls) el.style.setProperty('--bg', bg);
   }
+  inkNow = [mix(A.ink, Bc.ink, k), mix(A.btn, Bc.btn, k), mix(A.bink, Bc.bink, k)];
+  const inks = inkNow.join();
+  if (inks !== lastInk) { lastInk = inks; for (const el of inkEls) inkOf(el); }
 
   for (const L of layers) {
     let v = 0, near = L.ids[0];
     for (const id of L.ids) { const w = tvis(s, id); if (w > v) { v = w; near = id; } }
     const q = Math.round(v * 1000) / 1000;
+    if (q > 0 && L.ink && L.el._ink !== lastInk) inkOf(L.el);   // scene text and swatches: only while they show
     if (q === L.last && L.kind !== 'stamp') continue;
     L.last = q;
     const el = L.el, dir = s < near ? 1 : -1, off = 1 - q;
@@ -159,16 +172,17 @@ function ui(s, time, info) {
   const nv = SC[idx].nav;
   if (nv !== lastNav) { lastNav = nv; navLinks.forEach((a, j) => a.classList.toggle('on', j === nv)); }
 
-  const p = s / (N - 1), pw = prog.clientWidth;
+  const p = s / (N - 1);
   sun.style.transform = `translate3d(${(p * pw).toFixed(1)}px,0,0) rotate(${(s * 60).toFixed(1)}deg)`;
   progLine.style.width = (p * 100).toFixed(2) + '%';
 
-  stamp.style.transform = `rotate(${(time * 9 + s * 140).toFixed(2)}deg)`;
+  if (stampLayer.style.visibility === 'visible') stamp.style.transform = `rotate(${(time * 9 + s * 140).toFixed(2)}deg)`;
 
   // rings follow the tamper (scene 3) or the cup (scene 6)
   const rt = tvis(s, 2), rc = tvis(s, 5), ro = Math.max(rt, rc);
   if (ro > 0 && info) {
     const c = rt >= rc ? info.pf : info.cup;
+    if (rings._ink !== lastInk) inkOf(rings);
     rings.style.opacity = ro.toFixed(3);
     rings.style.transform = `translate3d(${c.x.toFixed(1)}px,${c.y.toFixed(1)}px,0) translate(-50%,-50%) rotate(${(time * 6).toFixed(2)}deg) scale(${(1.08 - ro * .08).toFixed(4)})`;
     rings.style.visibility = 'visible';
